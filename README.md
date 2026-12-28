@@ -92,9 +92,16 @@ Write `.plan-lanes-<plan>.json` beside the plan (`.plan-lanes-auth-refactor.json
 ```json
 {
   "dropEdges": ["3->8"],
-  "addEdges": [{ "from": 5, "to": 6, "reason": "both extend the same fixture" }]
+  "addEdges": [{ "from": 5, "to": 6, "reason": "both extend the same fixture" }],
+  "pin": { "2": "A", "12": "B" }
 }
 ```
+
+`pin` puts a task in the lane you name (a letter from A to Z), which is how a plan
+that all descends from Task 1 still splits into lanes. Tasks without a pin are
+packed as usual. Pinned lanes may outnumber `--max-lanes`: that flag caps how many
+processes run at once, not how many lanes there are. Barriers and finished tasks
+ignore it. `init` fixes the lanes, so set the pins before it.
 
 Commit this file — it documents a real decision. Do not commit the
 `.plan-state-*.json` checkpoint; that is run state.

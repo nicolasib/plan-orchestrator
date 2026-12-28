@@ -4,7 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const { parsePlan, EFFORT_LEVELS, effortErrors } = require('../src/parse-plan');
-const { buildDag } = require('../src/build-dag');
+const { buildDag, pinErrors } = require('../src/build-dag');
 const state = require('../src/state');
 const wt = require('../src/worktrees');
 const { runLanes, prepareLanes } = require('../src/run');
@@ -91,6 +91,11 @@ function loadOverrides(planPath, args) {
   }
 }
 
+function checkPins(plan, file, overrides) {
+  const bad = pinErrors(plan.tasks, overrides.pin);
+  if (bad.length) fail(bad.map((e) => `invalid pin in ${file} — ${e}`).join('\nplo: '), EXIT.ANALYSIS);
+}
+
 // ---------------------------------------------------------------- commands
 
 function cmdAnalyze(args) {
@@ -98,6 +103,7 @@ function cmdAnalyze(args) {
   const existing = state.load(abs);
   const done = resolveDone(plan, existing, args);
   const { file: ovFile, overrides } = loadOverrides(abs, args);
+  checkPins(plan, ovFile, overrides);
   const maxLanes = Number(args['max-lanes'] || (existing && existing.maxLanes) || 3);
 
   const dag = buildDag(plan.tasks, { done, maxLanes, overrides, inferSemantic: args['no-infer'] !== true });
@@ -124,7 +130,8 @@ function cmdInit(args) {
   }
 
   const done = resolveDone(plan, existing, args);
-  const { overrides } = loadOverrides(abs, args);
+  const { file: ovFile, overrides } = loadOverrides(abs, args);
+  checkPins(plan, ovFile, overrides);
   const maxLanes = Number(args['max-lanes'] || 3);
   const inferSemantic = args['no-infer'] !== true;
   const dag = buildDag(plan.tasks, { done, maxLanes, overrides, inferSemantic });
