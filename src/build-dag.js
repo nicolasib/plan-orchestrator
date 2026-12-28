@@ -198,15 +198,37 @@ function inferSemanticEdges(tasks) {
   return out;
 }
 
+/** The lane id a pin names, in upper case; null when it is not one letter. */
+const pinLane = (v) => (typeof v === 'string' && /^[A-Za-z]$/.test(v) ? v.toUpperCase() : null);
+
 /**
- * Pack tasks into at most maxLanes lanes.
+ * What is wrong with an override file's `pin`, one line per entry. Read against
+ * every task of the plan: a finished one keeps its pin without complaint.
+ */
+function pinErrors(tasks, pin) {
+  const known = new Set(tasks.map((t) => String(t.n)));
+  const errors = [];
+  for (const [n, lane] of Object.entries(pin || {})) {
+    if (!known.has(n)) errors.push(`T${n}: no such task in the plan`);
+    else if (!pinLane(lane)) errors.push(`T${n}: ${JSON.stringify(lane)} — use one letter from A to Z`);
+  }
+  return errors;
+}
+
+/**
+ * Pack tasks into lanes: at most maxLanes of them, unless `pin` names more.
+ *
+ * `pin` ({taskN: 'A'}) is the human's choice of lane and is placed first. Its
+ * lanes may outnumber maxLanes, which caps the processes running at once, not
+ * the lanes. Every lane keeps the one global topological order, so no set of
+ * pins can leave two lanes waiting on each other.
  *
  * Two tasks may share a lane freely — a lane is sequential, so packing can only
  * ever *remove* parallelism, never create a conflict. The packer therefore
  * optimises for balance: longest-chain-first into the lightest lane, with the
  * constraint that a task must land at or after all of its in-lane ancestors.
  */
-function packLanes(tasks, edges, maxLanes) {
+function packLanes(tasks, edges, maxLanes, pin = {}) {
   const nums = tasks.map((t) => t.n);
   const weight = new Map(tasks.map((t) => [t.n, t.weight || 1]));
   const { order, cycle } = topoSort(nums, edges);
@@ -223,6 +245,16 @@ function packLanes(tasks, edges, maxLanes) {
   const laneOf = new Map();
 
   for (const n of schedulable) {
+    const id = pinLane(pin[n]);
+    if (!id) continue;
+    let target = lanes.findIndex((l) => l.id === id);
+    if (target === -1) target = lanes.push({ id, tasks: [] }) - 1;
+    lanes[target].tasks.push(n);
+    laneOf.set(n, target);
+  }
+
+  for (const n of schedulable) {
+    if (laneOf.has(n)) continue; // pinned
     const inLaneAncestors = [...anc.get(n)].filter((a) => laneOf.has(a));
     const forced = new Set(inLaneAncestors.map((a) => laneOf.get(a)));
 
@@ -236,7 +268,7 @@ function packLanes(tasks, edges, maxLanes) {
       // and record a join so the runner waits for the others.
       target = [...forced].sort((a, b) => laneWeight(b) - laneWeight(a))[0];
     } else if (lanes.length < maxLanes) {
-      lanes.push({ id: laneId(lanes.length), tasks: [] });
+      lanes.push({ id: freeLaneId(), tasks: [] });
       target = lanes.length - 1;
     } else {
       target = lightestLane();
@@ -246,6 +278,11 @@ function packLanes(tasks, edges, maxLanes) {
     laneOf.set(n, target);
   }
 
+  function freeLaneId() {
+    let i = 0;
+    while (lanes.some((l) => l.id === laneId(i))) i += 1;
+    return laneId(i);
+  }
   function laneWeight(i) {
     return lanes[i].tasks.reduce((s, n) => s + (weight.get(n) || 1), 0);
   }
@@ -266,7 +303,7 @@ function packLanes(tasks, edges, maxLanes) {
   }
 
   return {
-    lanes: lanes.map((l) => ({
+    lanes: [...lanes].sort((a, b) => (a.id < b.id ? -1 : 1)).map((l) => ({
       ...l,
       tasks: l.tasks.sort((x, y) => order.indexOf(x) - order.indexOf(y)),
       weight: l.tasks.reduce((s, n) => s + (weight.get(n) || 1), 0),
@@ -292,7 +329,7 @@ function buildDag(tasks, opts = {}) {
     : inferSemanticEdges(tasks.filter((t) => !doneSet.has(t.n)));
   const semanticEdges = [...inferred, ...(opts.semanticEdges || [])];
   const { live, edges, conflicts } = buildEdges(tasks, { ...opts, semanticEdges });
-  const packed = packLanes(live, edges, maxLanes);
+  const packed = packLanes(live, edges, maxLanes, (opts.overrides && opts.overrides.pin) || {});
 
   return {
     maxLanes,
@@ -306,5 +343,5 @@ function buildDag(tasks, opts = {}) {
 
 module.exports = {
   buildDag, buildEdges, packLanes, topoSort, findBarriers, ancestorSets,
-  inferSemanticEdges, isDocPath, EDGE_KINDS, edgeKey,
+  inferSemanticEdges, isDocPath, pinErrors, EDGE_KINDS, edgeKey,
 };

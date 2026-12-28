@@ -141,10 +141,10 @@ function cleanup(repo) {
 }
 
 /** `plo init` + worktree preparation, in process. */
-function initRun(repo, { maxLanes = 2 } = {}) {
+function initRun(repo, { maxLanes = 2, overrides = {} } = {}) {
   const contents = fs.readFileSync(repo.planPath, 'utf8');
   const plan = parsePlan(contents);
-  const dag = buildDag(plan.tasks, { maxLanes });
+  const dag = buildDag(plan.tasks, { maxLanes, overrides });
   const st = state.create({
     planPath: repo.planPath,
     planContents: contents,
@@ -375,4 +375,34 @@ test('manual merge: resume never counts merge commits as the task\'s work, wheth
   rec = state.load(repo.planPath).tasks['3'];
   assert.equal(rec.status, state.STATUS.PENDING);
   assert.deepEqual(rec.commits, []);
+});
+
+// --- 5. pinned lanes past the process ceiling -----------------------------
+
+test('pin: five lanes at maxLanes 2 never run more than two agents at once, and all finish', async (t) => {
+  // T2–T6 all consume T1. Built from an array so no heading starts a line here.
+  const planText = ['# Pinned plan', '', ...[1, 2, 3, 4, 5, 6].flatMap((n) => [
+    `### Task ${n}: Part ${n}`, '', '**Files:**', `- Create: \`src/p${n}.js\``, '',
+    ...(n > 1 ? ['**Interfaces:**', '- Consumes: `core()` (Task 1).', ''] : []),
+    '- [ ] step', '',
+  ])].join('\n');
+  const repo = makeRepo(planText);
+  t.after(() => cleanup(repo));
+  const { st, plan, dag } = initRun(repo, { maxLanes: 2, overrides: { pin: { 1: 'A', 2: 'A', 3: 'B', 4: 'C', 5: 'D', 6: 'E' } } });
+  assert.deepEqual(st.lanes.map((l) => l.id), ['A', 'B', 'C', 'D', 'E'], 'premise: more lanes than processes');
+  useSpec(repo, Object.fromEntries([1, 2, 3, 4, 5, 6].map((n) => [n, {
+    sleepMs: 150, requires: n > 1 ? ['src/p1.js'] : [], writes: { [`src/p${n}.js`]: `// ${n}\n` },
+  }])));
+
+  const { res, log } = await run(repo, st, plan, dag);
+
+  assert.ok(res.allLanesDone, JSON.stringify(res.stuck));
+  let live = 0;
+  let peak = 0;
+  for (const line of log.split('\n')) {
+    if (/: started —/.test(line)) peak = Math.max(peak, live += 1);
+    else if (/: done —/.test(line)) live -= 1;
+  }
+  assert.equal(live, 0, 'every start has its end in the log');
+  assert.equal(peak, 2);
 });

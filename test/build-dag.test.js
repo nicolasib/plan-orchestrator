@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { buildDag, buildEdges, topoSort, findBarriers, inferSemanticEdges, isDocPath } = require('../src/build-dag');
+const { buildDag, buildEdges, topoSort, findBarriers, inferSemanticEdges, isDocPath, pinErrors } = require('../src/build-dag');
 
 /** Minimal task shape the DAG builder needs. */
 const T = (n, writes = [], extra = {}) => ({
@@ -132,4 +132,92 @@ test('a barrier is never packed into a lane', () => {
   const dag = buildDag(tasks, { maxLanes: 3 });
   assert.deepEqual(dag.barriers, [3]);
   assert.ok(!dag.lanes.flatMap((l) => l.tasks).includes(3));
+});
+
+// --- pin: the lane a human chose for a task --------------------------------
+
+const lanesOf = (dag) => Object.fromEntries(dag.lanes.map((l) => [l.id, l.tasks]));
+
+// Everything descends from T1 and T7 wraps up: without pins, one lane.
+const FAN = [
+  T(1, ['src/core.js']),
+  T(2, ['src/b.js'], { consumes: [1] }), T(3, ['src/c.js'], { consumes: [1] }),
+  T(4, ['src/d.js'], { consumes: [2] }), T(5, ['src/e.js'], { consumes: [3] }),
+  T(6, ['src/f.js'], { consumes: [1] }),
+  T(7, []),
+];
+
+test('pin: a plan that all descends from Task 1 splits into the lanes a human chose', () => {
+  assert.deepEqual(lanesOf(buildDag(FAN, { maxLanes: 3 })), { A: [1, 2, 3, 4, 5, 6] }, 'premise: one lane without pins');
+
+  const dag = buildDag(FAN, { maxLanes: 3, overrides: { pin: { 1: 'A', 2: 'A', 4: 'A', 3: 'b', 5: 'B', 6: 'C' } } });
+  assert.deepEqual(lanesOf(dag), { A: [1, 2, 4], B: [3, 5], C: [6] }, 'a lowercase letter names the same lane');
+  assert.deepEqual(dag.barriers, [7]);
+  assert.deepEqual(dag.joins.map((j) => `${j.from}${j.fromLane}->${j.to}${j.toLane}`), ['1A->3B', '1A->6C']);
+});
+
+test('pin: more pinned lanes than maxLanes, listed by id', () => {
+  const dag = buildDag(FAN, { maxLanes: 2, overrides: { pin: { 1: 'E', 2: 'D', 3: 'C', 4: 'B', 5: 'A', 6: 'E' } } });
+  assert.equal(dag.maxLanes, 2, 'the process ceiling is untouched');
+  assert.deepEqual(dag.lanes.map((l) => l.id), ['A', 'B', 'C', 'D', 'E']);
+  assert.deepEqual(lanesOf(dag), { A: [5], B: [4], C: [3], D: [2], E: [1, 6] });
+});
+
+test('pin: a loose task follows its ancestors, or opens a lane no pin has taken', () => {
+  const tasks = [
+    T(1, ['src/a.js']), T(2, ['src/b.js']), T(3, ['src/c.js']),
+    T(4, ['src/d.js'], { consumes: [3] }), T(5, ['src/e.js']),
+  ];
+  const pin = { 2: 'A', 3: 'C' };
+  assert.deepEqual(lanesOf(buildDag(tasks, { maxLanes: 3, overrides: { pin } })), { A: [2, 5], B: [1], C: [3, 4] });
+  // The pinned lanes already fill the ceiling: loose tasks open none.
+  assert.deepEqual(lanesOf(buildDag(tasks, { maxLanes: 2, overrides: { pin } })), { A: [1, 2, 5], C: [3, 4] });
+});
+
+test('pin: a lane keeps the topological order, whatever the task numbers say', () => {
+  const tasks = [
+    T(1, ['src/a.js']), T(2, ['src/b.js'], { consumes: [5] }), T(3, ['src/c.js']),
+    T(4, ['src/d.js'], { consumes: [2] }), T(5, ['src/e.js'], { consumes: [3] }),
+  ];
+  const dag = buildDag(tasks, { maxLanes: 2, overrides: { pin: { 4: 'B', 2: 'A', 5: 'A', 1: 'B', 3: 'B' } } });
+  assert.deepEqual(dag.order, [1, 3, 5, 2, 4]);
+  assert.deepEqual(lanesOf(dag), { A: [5, 2], B: [1, 3, 4] });
+});
+
+test('pin: barriers and finished tasks ignore it', () => {
+  const pin = { 1: 'D', 2: 'A', 3: 'B', 4: 'A', 5: 'B', 6: 'C', 7: 'E' };
+  const dag = buildDag(FAN, { maxLanes: 3, done: [1], overrides: { pin } });
+  assert.deepEqual(lanesOf(dag), { A: [2, 4], B: [3, 5], C: [6] });
+  assert.deepEqual(dag.barriers, [7]);
+  assert.deepEqual(pinErrors(FAN, pin), []);
+});
+
+test('pinErrors: a value that is not a letter, and a task the plan does not have', () => {
+  assert.deepEqual(pinErrors(FAN, { 1: 'a', 2: 'Z' }), []);
+  assert.deepEqual(pinErrors(FAN), []);
+  assert.deepEqual(pinErrors(FAN, { 1: 'AA', 2: 3, 3: '', 4: 'Ç', 5: null }), [
+    'T1: "AA" — use one letter from A to Z',
+    'T2: 3 — use one letter from A to Z',
+    'T3: "" — use one letter from A to Z',
+    'T4: "Ç" — use one letter from A to Z',
+    'T5: null — use one letter from A to Z',
+  ]);
+  assert.deepEqual(pinErrors(FAN, { 99: 'A' }), ['T99: no such task in the plan']);
+});
+
+test('without pin the lanes are the ones the packer always made', () => {
+  const tasks = [
+    T(1, ['src/a.js']), T(2, ['src/b.js'], { weight: 30 }), T(3, ['src/c.js'], { consumes: [1, 2] }),
+    T(4, ['src/d.js']), T(5, ['src/e.js'], { consumes: [4] }), T(6, []),
+  ];
+  const join = { from: 1, to: 3, fromLane: 'A', toLane: 'B', kind: 'interface' };
+  const two = buildDag(tasks, { maxLanes: 2 });
+  assert.deepEqual(two.lanes, [{ id: 'A', tasks: [1, 4, 5], weight: 30 }, { id: 'B', tasks: [2, 3], weight: 40 }]);
+  assert.deepEqual([two.barriers, two.joins], [[6], [join]]);
+  const three = buildDag(tasks, { maxLanes: 3 });
+  assert.deepEqual(three.lanes, [
+    { id: 'A', tasks: [1], weight: 10 }, { id: 'B', tasks: [2, 3], weight: 40 }, { id: 'C', tasks: [4, 5], weight: 20 },
+  ]);
+  assert.deepEqual([three.barriers, three.joins], [[6], [join]]);
+  assert.deepEqual(buildDag(tasks, { maxLanes: 3, overrides: { pin: {} } }), three);
 });
